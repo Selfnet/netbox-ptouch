@@ -1,0 +1,73 @@
+{% load helpers l10n %}
+{% url 'plugins:netbox_ptouch:label' app_label=object|meta:'app_label' model=object|meta:'model_name' pk=object.pk as url %}
+<form method="post" action="{{ url }}">
+  {% csrf_token %}
+  <div class="modal-header">
+    <h5 class="modal-title">Label: {{ object }}</h5>
+    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+  </div>
+  <div class="modal-body">
+    {% if form.fields.printer.queryset.exists %}
+      <div class="row g-2 mb-3">
+        {# another printer holds another tape, so the chosen one is not kept #}
+        <div class="col-md-6" hx-get="{{ url }}" hx-target="#htmx-modal-content" hx-trigger="change"
+             hx-include="#id_label_printer, #id_label_copies, #id_label_diameter">
+          <label class="form-label" for="{{ form.printer.id_for_label }}">{{ form.printer.label }}</label>
+          {{ form.printer }}
+        </div>
+        {# the layout depends on the tape #}
+        <div class="col-md-4" hx-get="{{ url }}" hx-target="#htmx-modal-content" hx-trigger="change"
+             hx-include="#id_label_printer, #id_label_tape_width, #id_label_copies, #id_label_diameter">
+          <label class="form-label" for="{{ form.tape_width.id_for_label }}">{{ form.tape_width.label }}</label>
+          {{ form.tape_width }}
+        </div>
+        <div class="col-md-2">
+          <label class="form-label" for="{{ form.copies.id_for_label }}">{{ form.copies.label }}</label>
+          {{ form.copies }}
+        </div>
+        {% if form.layout and printer %}
+          <div class="col-md-6" hx-get="{{ url }}" hx-target="#htmx-modal-content" hx-trigger="change"
+               hx-include="closest form" hx-params="printer,tape_width,copies,layout,diameter">
+            <label class="form-label" for="{{ form.layout.id_for_label }}">{{ form.layout.label }}</label>
+            {{ form.layout }}
+          </div>
+          <div class="col-md-6" hx-get="{{ url }}" hx-target="#htmx-modal-content" hx-trigger="change"
+               hx-include="closest form" hx-params="printer,tape_width,copies,layout,diameter">
+            <label class="form-label" for="{{ form.diameter.id_for_label }}">{{ form.diameter.label }}</label>
+            {{ form.diameter }}
+          </div>
+        {% endif %}
+      </div>
+      {% if not printer %}
+        <span class="text-muted">Choose a printer to see the label</span>
+      {% else %}
+        {% if problem %}
+          <div class="alert alert-danger d-flex align-items-center justify-content-between" role="alert">
+            <span><i class="mdi mdi-alert"></i> {{ problem }}</span>
+            <button type="button" class="btn btn-sm" hx-get="{{ url }}" hx-target="#htmx-modal-content"
+                    hx-include="closest form" hx-params="printer,tape_width,copies,layout,diameter">Check again</button>
+          </div>
+        {% elif not status %}
+          <div class="alert alert-warning" role="alert">
+            The printer does not report its tape. Check yourself that the chosen one is inserted.
+          </div>
+        {% endif %}
+        {% if error %}
+          <div class="alert alert-danger" role="alert">Label cannot be printed: {{ error }}</div>
+        {% else %}
+          <img src="data:image/png;base64,{{ image }}" alt="Preview of the label" class="d-block border rounded-1"
+               style="width: {{ width|unlocalize }}mm; max-width: 100%">
+          <small class="text-muted">{{ length }} mm long</small>
+        {% endif %}
+      {% endif %}
+    {% else %}
+      <span class="text-muted">No label printer available</span>
+    {% endif %}
+  </div>
+  <div class="modal-footer">
+    <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+    <button type="submit" class="btn btn-primary"{% if not image or problem %} disabled{% endif %}>
+      <i class="mdi mdi-printer"></i> Print label
+    </button>
+  </div>
+</form>

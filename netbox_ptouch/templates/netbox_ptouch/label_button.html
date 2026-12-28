@@ -1,0 +1,5 @@
+{% load helpers %}<button type="button" class="btn btn-outline-primary" data-bs-toggle="modal" data-bs-target="#htmx-modal"
+        hx-get="{% url 'plugins:netbox_ptouch:label' app_label=object|meta:'app_label' model=object|meta:'model_name' pk=object.pk %}"
+        hx-target="#htmx-modal-content">
+  <i class="mdi mdi-printer"></i> Label
+</button>

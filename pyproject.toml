@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "netbox-ptouch"
+version = "0.1.0"
+description = "NetBox plugin that prints labels directly on Brother P-touch network printers"
+readme = "README.md"
+license = "MIT AND OFL-1.1"
+license-files = ["LICENSE", "netbox_ptouch/fonts/OFL.txt"]
+requires-python = ">=3.12"
+dependencies = ["segno>=1.6", "Pillow>=12"]
+
+[project.urls]
+Homepage = "https://github.com/Selfnet/netbox-ptouch"
+Issues = "https://github.com/Selfnet/netbox-ptouch/issues"
+
+[tool.setuptools.packages.find]
+include = ["netbox_ptouch*"]
+
+[tool.setuptools.package-data]
+netbox_ptouch = ["templates/**/*.html", "fonts/*"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I"]
+
+[tool.ruff.lint.isort]
+section-order = ["future", "standard-library", "third-party", "netbox", "first-party", "local-folder"]
+
+[tool.ruff.lint.isort.sections]
+netbox = ["core", "dcim", "extras", "ipam", "netbox", "users", "utilities", "virtualization"]
+
+[tool.ruff.lint.per-file-ignores]
+"netbox_ptouch/migrations/*" = ["E501"]

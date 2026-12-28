@@ -1,0 +1,21 @@
+name: CI
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: pipx run --spec ruff==0.17.8 ruff check .
+      - run: dev/netbox.sh ci
+      # Pillow GHSA-rr9w-vmjp-9cg9 requires ImageMath on untrusted integer images.
+      # This plugin creates its own rasters and never uses ImageMath. Revisit on Pillow upgrade.
+      - run: |
+          pipx run --spec pip-audit==2.10.1 pip-audit --strict --disable-pip --no-deps \
+            --ignore-vuln CVE-2026-137940 -r "$RUNNER_TEMP/ptouch-requirements.txt"

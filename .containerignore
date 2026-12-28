@@ -1,0 +1,8 @@
+*
+!pyproject.toml
+!LICENSE
+!README.md
+!netbox_ptouch/
+!netbox_ptouch/**
+**/__pycache__/
+**/.env*

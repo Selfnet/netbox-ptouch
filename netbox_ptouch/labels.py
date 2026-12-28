@@ -1,0 +1,359 @@
+"""
+Labels for Brother P-touch printers in the network.
+
+Follows the Brother "Raster Command Reference" for PT-E550W/P750W/P710BT and PT-P900/P900W/P950NW/P910BT.
+"""
+import math
+import socket
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from urllib.parse import quote
+
+import segno
+from PIL import Image, ImageDraw, ImageFont
+
+from netbox.plugins import get_plugin_config
+
+from .printer_status import read_status
+
+TIMEOUT = 5
+THRESHOLD = 128
+MM_PER_INCH = 25.4
+FONTS = Path(__file__).parent / 'fonts'
+
+# All sizes in mm. Text does not grow with the tape: a wide tape holds more lines, which makes the label shorter.
+NAME_HEIGHT = 5.5
+LINE_HEIGHT = 2.8
+MIN_LINE_HEIGHT = 1.6
+MAX_NAME_LENGTH = 45
+MAX_LENGTH = 100  # of a label or one side of a flag
+QR_SIZE = 12.5
+MIN_MODULE = 0.25  # smaller dots of a QR code are hard to scan
+GAP = 1.5
+OVERLAP = 5  # of a label that is wrapped around a cable
+FULL_HEIGHT = 18  # print area of the 24 mm tape, everything is larger on a wider tape
+
+FLAG, WRAP = 'flag', 'wrap'
+LAYOUTS = {FLAG: 'Flag', WRAP: 'Wrap around'}
+MIN_WRAP_WIDTH = 18
+
+
+class LabelError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Label:
+    name: str
+    lines: tuple = ()
+    codes: tuple = ()  # contents for the QR code, the first one that fits is used
+
+
+@dataclass(frozen=True)
+class Family:
+    dpi: int
+    invalidate: int
+    margin: int  # in front of and behind the label, 2 mm
+    min_length: int
+    max_length: int
+    last_page: int
+    tapes: dict  # width in mm: (pins of the margin at the first byte, pins of the print area)
+    pins: int
+
+
+PT_700 = Family(180, 100, 14, 31, 7086, 1, {
+    3: (52, 24), 6: (48, 32), 9: (39, 50), 12: (29, 70), 18: (8, 112), 24: (0, 128)}, 128)
+PT_900 = Family(360, 200, 28, 57, 14173, 2, {
+    3: (264, 48), 6: (256, 64), 9: (235, 106), 12: (213, 150), 18: (171, 234), 24: (128, 320), 36: (61, 454)}, 560)
+FAMILIES = {'PT-E550W': PT_700, 'PT-P750W': PT_700, 'PT-P900W': PT_900, 'PT-P950NW': PT_900}
+TAPES = {3: '3.5 mm', 6: '6 mm', 9: '9 mm', 12: '12 mm', 18: '18 mm', 24: '24 mm', 36: '36 mm'}
+
+
+def _cable_end(terminations):
+    # the text of a port may include its label, which makes the printed label too long
+    names = (f'{getattr(end, "parent_object", None) or ""} {getattr(end, "name", end)}'.strip()
+             for end in terminations)
+    return ', '.join(names) or '-'
+
+
+def _get_cable_path(cable):
+    if path := get_plugin_config('netbox_ptouch', 'cable_url'):
+        return path.replace('{label}', quote(cable.label))
+    return cable.get_absolute_url()
+
+
+def _get(obj, *names):
+    """First of these attributes that is filled"""
+    return next((value for name in names if (value := getattr(obj, name, None))), None)
+
+
+def get_label(obj, base):
+    """What is on the label of an object. Base is the URL of NetBox."""
+    kind = obj._meta.model_name
+    if kind == 'cable':
+        codes = (base + _get_cable_path(obj), obj.label) if obj.label else (base + obj.get_absolute_url(),)
+        return Label(str(obj), (_cable_end(obj.a_terminations), _cable_end(obj.b_terminations)), codes)
+    codes = (base + obj.get_absolute_url(),)
+    if kind == 'device':
+        # without the place, which is wrong after a move. The QR code leads to it.
+        return Label(str(obj), (obj.device_type.model, *([f'SN {obj.serial}'] if obj.serial else ())), codes)
+    parent = _get(obj, 'parent_object', 'device', 'virtual_machine', 'rack', 'location', 'site')
+    # components include their label in the text
+    name = obj.name if getattr(obj, 'parent_object', None) else str(obj)
+    detail = _get(obj, 'serial', 'description')
+    return Label(name, (str(parent or obj._meta.verbose_name), *([detail] if detail else ())), codes)
+
+
+def get_places(obj):
+    """IDs of the locations and sites an object is in"""
+    kind = obj._meta.model_name
+    if kind == 'cable':
+        ends = obj.terminations.values_list('_location', '_site')
+        return {location for location, _ in ends}, {site for _, site in ends}
+    parts = [part for part in (obj, _get(obj, 'parent_object', 'device'), _get(obj, 'rack')) if part]
+    locations = {_get(part, 'location_id', '_location_id') for part in parts}
+    sites = {_get(part, 'site_id', '_site_id') for part in parts}
+    if kind in ('location', 'site'):
+        (locations if kind == 'location' else sites).add(obj.pk)
+    return locations - {None}, sites - {None}
+
+
+@lru_cache(maxsize=256)
+def _get_font(size, bold):
+    return ImageFont.truetype(FONTS / ('Lato-Bold.woff2' if bold else 'Lato-Regular.woff2'), size)
+
+
+def _measure(text, size, bold):
+    font = _get_font(size, bold)
+    top, bottom = font.getbbox('Ägjp|')[1::2]
+    return math.ceil(font.getlength(text)) + 1, bottom - top, top
+
+
+def _fit(text, height, width=None, bold=False):
+    """Largest font size for a line of this height and width"""
+    reference = _measure(text, 100, bold)
+    factor = height / reference[1]
+    if width is not None:
+        factor = min(factor, width / reference[0])
+    size = max(int(100 * factor) + 1, 1)
+    while size > 1:
+        found = _measure(text, size, bold)
+        if found[1] <= height and (width is None or found[0] <= width):
+            break
+        size -= 1
+    return size
+
+
+def _draw_line(text, size, bold=False):
+    width, height, top = _measure(text, size, bold)
+    image = Image.new('L', (width, height))
+    ImageDraw.Draw(image).text((0, -top), text, fill=255, font=_get_font(size, bold))
+    return image
+
+
+def _join(images, gap=0, vertical=False):
+    """Images below each other, or beside each other and centered"""
+    images = [image for image in images if image]
+    space = gap * (len(images) - 1)
+    if vertical:
+        joined = Image.new('L', (max(image.width for image in images), sum(image.height for image in images) + space))
+    else:
+        joined = Image.new('L', (sum(image.width for image in images) + space, max(image.height for image in images)))
+    position = 0
+    for image in images:
+        joined.paste(image, (0, position) if vertical else (position, (joined.height - image.height) // 2))
+        position += (image.height if vertical else image.width) + gap
+    return joined
+
+
+def draw_qr(codes, size, dpi):
+    """QR code with the first content that fits, None if all of them need more space"""
+    for code in codes:
+        matrix = segno.make(code, error='l', micro=False).matrix
+        scale = size // len(matrix)
+        if scale / dpi * MM_PER_INCH >= MIN_MODULE:
+            image = Image.new('L', (len(matrix),) * 2)
+            image.putdata([255 if module else 0 for row in matrix for module in row])
+            return image.resize((len(matrix) * scale,) * 2, Image.Resampling.NEAREST)
+    return None
+
+
+def _split(line):
+    """Two lines of similar length"""
+    # never cuts off a few characters such as "SN"
+    spaces = [index for index, char in enumerate(line) if char == ' ' and 4 <= index <= len(line) - 5]
+    if not spaces:
+        return [line]
+    middle = min(spaces, key=lambda index: abs(index - len(line) / 2))
+    return [line[:middle], line[middle + 1:]]
+
+
+def _split_all(lines):
+    return [part for line in lines for part in _split(line)]
+
+
+def _draw_block(label, height, mm):
+    """QR code, name and details in the height of the tape, as short as possible"""
+    scale = max(1, height / mm / FULL_HEIGHT)
+    lines = [line for line in label.lines if line]
+    if height < 4 * mm:
+        # there is only space for the name
+        lines = []
+    if height < 6 * mm:
+        # one line, the details in half the height beside it
+        name = _draw_line(label.name, _fit(label.name, height, MAX_NAME_LENGTH * mm, bold=True), bold=True)
+        details = [_draw_line(line, _fit(line, height // 2)) for line in lines]
+        return _join([name, _join(details, vertical=True) if details else None], round(GAP * mm))
+    name_share = 1.3  # the name is at least this much higher than a line
+    line_height = int(min(LINE_HEIGHT * scale * mm, height / (len(lines) + name_share)))
+
+    def draw(lines):
+        name_height = int(min(NAME_HEIGHT * scale * mm, height - len(lines) * line_height))
+        size = max(_fit(label.name, name_height, MAX_NAME_LENGTH * scale * mm, bold=True),
+                   _fit(label.name, line_height, bold=True))
+        return _join([_draw_line(label.name, size, bold=True),
+                      *(_draw_line(line, _fit(line, line_height)) for line in lines)], vertical=True)
+
+    choices = [lines]
+    if height >= (len(_split_all(lines)) + name_share) * line_height:
+        choices.append(_split_all(lines))
+    text = min(map(draw, choices), key=lambda image: image.width)
+    code = draw_qr(label.codes, int(min(height, QR_SIZE * scale * mm)), mm * MM_PER_INCH)
+    return _join([code, text], round(GAP * mm))
+
+
+def _draw_wrapped_block(label, width, height, mm):
+    """Lines along the cable, None if they do not fit into this height around it"""
+    minimum, gap = MIN_LINE_HEIGHT * mm, round(GAP * mm)
+    for code in (draw_qr(label.codes, int(min(QR_SIZE * mm, 0.6 * height, width / 2)), mm * MM_PER_INCH), None):
+        name_width = width - (code.width + gap if code else 0)
+        rest = height - (code.height + gap // 2 if code else 0)
+        # with a code the name is beside it, otherwise above the lines
+        rows = len(label.lines) + (0 if code else 1.3)
+        line_height = int(min(LINE_HEIGHT * mm, rest / rows))
+        name_height = code.height if code else rest - len(label.lines) * line_height
+        if line_height < minimum:
+            continue
+        name = _fit(label.name, int(min(NAME_HEIGHT * mm, name_height)), name_width, bold=True)
+        choices = [label.lines]
+        if rest >= len(_split_all(label.lines)) * line_height:
+            choices.append(_split_all(label.lines))
+        size, lines = max(((min(_fit(line, line_height, width) for line in lines), lines) for lines in choices),
+                          key=lambda choice: choice[0])
+        if min(_measure('x', size, False)[1], _measure('x', name, True)[1]) < minimum:
+            continue
+        head = _join([code, _draw_line(label.name, name, bold=True)], gap)
+        text = _join([_draw_line(line, size) for line in lines], vertical=True)
+        return _join([head, text], gap // 2 if code else 0, vertical=True)
+    return None
+
+
+def _draw_flag(label, height, diameter, mm):
+    """The same text at both ends of the tape, which are stuck together behind the cable"""
+    side = _draw_block(label, height, mm)
+    return _join([side, side], round(math.pi * diameter * mm)), side.width
+
+
+def _draw_wrap(label, height, diameter, family, mm):
+    """Fits around the cable. The end of the tape covers its beginning, which therefore stays empty."""
+    around, overlap = round(math.pi * diameter * mm), round(OVERLAP * mm)
+    # the printer adds its margin at both ends
+    start, end = overlap - family.margin, around + overlap - 2 * family.margin
+    block = _draw_wrapped_block(label, height, end - start, mm) if end > start else None
+    if not block:
+        raise LabelError('the cable is too thin to wrap this text around it, print a flag instead')
+    image = Image.new('L', (end, height))
+    # on a thick cable the text is readable from all sides
+    count = max((end - start) // (block.height + round(2 * GAP * mm)), 1)
+    step = (end - start) / count
+    for number in range(count):
+        position = start + int(number * step + (step - block.height) / 2)
+        image.paste(block.transpose(Image.Transpose.ROTATE_90), (position, (height - block.width) // 2))
+    return image
+
+
+def draw_label(label, model, tape_width, layout=None, diameter=None):
+    """Black is 1. Layout and diameter in mm are for cables."""
+    family = FAMILIES[model]
+    height, mm = family.tapes[tape_width][1], family.dpi / MM_PER_INCH
+    if layout == WRAP:
+        if tape_width < MIN_WRAP_WIDTH:
+            raise LabelError(f'only a tape of at least {MIN_WRAP_WIDTH} mm can be wrapped around a cable')
+        drawn, length = _draw_wrap(label, height, diameter, family, mm), 0
+    elif layout == FLAG:
+        drawn, length = _draw_flag(label, height, diameter, mm)
+    else:
+        drawn = _draw_block(label, height, mm)
+        length = drawn.width
+    if length > MAX_LENGTH * mm or drawn.width + 2 * family.margin > family.max_length:
+        raise LabelError('the text is too long')
+    image = Image.new('L', (max(drawn.width, family.min_length), height))
+    image.paste(drawn, (0, (height - drawn.height) // 2))
+    return image.point(lambda value: 255 if value >= THRESHOLD else 0, mode='1')
+
+
+def draw_tape(label, model, tape_width):
+    """Preview: the label in black on the whole piece of tape"""
+    family = FAMILIES[model]
+    height = round((3.5 if tape_width == 3 else tape_width) / MM_PER_INCH * family.dpi)
+    tape = Image.new('1', (label.width + 2 * family.margin, height), 1)
+    tape.paste(0, (family.margin, (height - label.height) // 2), label)
+    return tape
+
+
+def get_length(tape, model):
+    """Length in mm"""
+    return round(tape.width / FAMILIES[model].dpi * MM_PER_INCH)
+
+
+def encode_job(label, model, tape_width, copies):
+    family = FAMILIES[model]
+    offset, _ = family.tapes[tape_width]
+    # one row per raster line: the label moves through the printer lengthwise, its upper edge is the first byte
+    lines = Image.new('1', (family.pins, label.width))
+    lines.paste(label.transpose(Image.Transpose.TRANSPOSE), (offset, 0))
+    size, data = family.pins // 8, lines.tobytes()
+    raster = b''
+    for start in range(0, len(data), size):
+        line = data[start:start + size]
+        # compression is required, but a line may be sent as one uncompressed run
+        raster += b'G' + (size + 1).to_bytes(2, 'little') + bytes((size - 1,)) + line if any(line) else b'Z'
+
+    job = bytes(family.invalidate) + b'\x1b@'
+    for page in range(copies):
+        last = page == copies - 1
+        number = family.last_page if last and family.last_page == 2 else min(page, 1)
+        media_width = 4 if tape_width == 3 else tape_width
+        job += b'\x1bia\x01'  # raster mode
+        # the printer refuses the job if another tape is inserted
+        job += b'\x1biz\x84\x00' + bytes((media_width, 0)) + label.width.to_bytes(4, 'little') + bytes((number, 0))
+        job += b'\x1biM\x40\x1biA\x01\x1biK\x0c'  # cut every label, half cut, feed after the last one
+        job += b'\x1bid' + family.margin.to_bytes(2, 'little')
+        job += b'M\x02' + raster + (b'\x1a' if last else b'\x0c')
+    return job
+
+
+def find_problem(status, tape_width):
+    """Why the printer cannot print on this tape, None if it can or does not tell"""
+    if status is None:
+        return None
+    if status.errors:
+        return ', '.join(status.errors)
+    if status.tape_width != tape_width:
+        return f'{TAPES.get(status.tape_width, "unknown")} tape is in the printer, but {TAPES[tape_width]} is chosen'
+    return None
+
+
+def print_label(printer, label, tape_width, copies, layout=None, diameter=None):
+    if not printer.destination_allowed():
+        raise LabelError('printer destination is not allowed')
+    label = draw_label(label, printer.model, tape_width, layout, diameter)
+    if problem := find_problem(read_status(printer.host), tape_width):
+        raise LabelError(problem)
+    job = encode_job(label, printer.model, tape_width, copies)
+    try:
+        with socket.create_connection((printer.host, printer.port), timeout=TIMEOUT) as connection:
+            connection.sendall(job)
+    except OSError as error:
+        raise LabelError(f'{printer} cannot be reached: {error}') from error
