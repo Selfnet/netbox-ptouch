@@ -15,8 +15,6 @@
                  outline:1px dashed #64748b88; cursor:move; user-select:none; mix-blend-mode:multiply}
   #board img {width:100%; height:100%; display:block; pointer-events:none}
   #board button:hover, #board button.active {outline:2px solid #1464cc; z-index:2}
-  #board button.active::before {content:attr(aria-label); position:absolute; bottom:100%; left:-2px;
-      color:white; background:#1464cc; padding:1px 5px; font-size:11px; white-space:nowrap; pointer-events:none}
   #board button.active span {position:absolute; right:-8px; bottom:-8px; width:16px; height:16px;
       border-radius:3px; border:2px solid white; background:#1464cc; cursor:nwse-resize}
   #proof {image-rendering:pixelated; max-height:145px; max-width:100%}
@@ -37,6 +35,20 @@
   {{ form.boxes }}{{ form.elements }}
   <div class="card-header gap-2 flex-wrap">
     <h2 class="card-title me-auto">{% if form.instance.pk %}Edit design · {{ form.instance.name|default:"Default" }}{% else %}New design{% endif %}</h2>
+    <div class="dropdown">
+      <button type="button" class="btn dropdown-toggle" data-bs-toggle="dropdown" aria-expanded="false">
+        Saved designs ({{ designs|length }})
+      </button>
+      <div id="saved-designs" class="dropdown-menu dropdown-menu-end overflow-auto" style="max-height:55vh">
+        {% for design in designs %}
+          <a class="dropdown-item flex-column align-items-start{% if design.pk == form.instance.pk %} active{% endif %}"
+             data-type="{{ design.object_type }}" href="{% url 'plugins:netbox_ptouch:edit_design' design.pk %}">
+            <strong>{{ design.name|default:"Default" }}</strong>
+            <small>{{ design.object_type }} · {{ design.get_tape_width_display }} · {{ design.get_layout_display }}</small>
+          </a>
+        {% empty %}<span class="dropdown-item-text">No designs saved yet.</span>{% endfor %}
+      </div>
+    </div>
     {% if form.instance.pk and perms.netbox_ptouch.print_labelprinter %}
       <button id="open-print" type="button" class="btn btn-outline-primary" disabled
               data-bs-toggle="modal" data-bs-target="#htmx-modal" hx-target="#htmx-modal-content"
@@ -49,6 +61,7 @@
     {% if form.instance.pk %}<button type="submit" class="btn" name="action" value="copy" id="copy-design" title="Enter a new name before saving a copy">Save as copy</button>{% endif %}
     <button class="btn btn-primary" id="save-design" name="action" value="save" disabled>Save design</button>
   </div>
+  <div id="print-result" role="status" hidden></div>
   <div class="card-body">
     <noscript>Enable JavaScript to edit designs.</noscript>
     {% if form.errors %}<div class="alert alert-danger">{{ form.errors }}</div>{% endif %}
@@ -73,6 +86,9 @@
         <input id="diameter" name="diameter" class="form-control" type="number" step="any" min="1" max="100" value="{{ diameter|unlocalize }}"><small class="text-muted">Used for preview and direct printing only.</small></div>
     </div>
     <small id="search-info" class="text-muted"></small>
+    {% if form.instance.pk and perms.netbox_ptouch.print_labelprinter %}
+      <small id="print-help" class="text-muted"></small>
+    {% endif %}
   </div>
   <div class="row g-0 border-top">
     <div class="col-lg-8 border-end">
@@ -88,12 +104,16 @@
           <button type="button" class="btn btn-sm" id="undo">Undo</button>
           <button type="button" class="btn btn-sm" id="clear">Clear canvas</button>
         </div>
-        <div id="workspace"><div id="board"></div></div>
+        <div id="workspace" class="position-relative">
+          <span id="selection" class="position-absolute top-0 start-0 m-1 px-2 bg-primary text-white small rounded"></span>
+          <div id="board"></div>
+        </div>
         <div class="bar px-3 pt-2 small text-muted">
           <span>Drag to move · Resize with the blue corner · Arrow keys move · Shift + arrows resize</span>
           <span id="dimensions" class="ms-auto"></span>
         </div>
         <div class="text-warning px-3 small" id="overlap"></div>
+        <div class="text-muted px-3 small" id="placement-info" role="status"></div>
       </div>
       <div class="p-3">
         <div class="bar mb-2"><strong>Live print preview</strong><small id="feedback" role="status" class="text-muted ms-auto"></small></div>
@@ -119,6 +139,7 @@
         <label for="element">Selected element</label>
         <select id="element" class="form-select no-ts" aria-label="Selected element"></select>
         <div id="controls">
+          <button type="button" class="btn btn-sm mt-2" id="convert" hidden></button>
           <div class="prop" id="source-wrap">
             <label for="source" id="source-label">NetBox field</label>
             <select id="source" class="form-select no-ts"></select>
@@ -169,7 +190,7 @@
   </div>
   {% if form.instance.pk %}
     <div class="card-footer bar">
-      <small>Choose a preview object to print the saved design, or open a matching object → Label → select tape{% if form.instance.layout != 'plain' %} and layout{% endif %} → Design.</small>
+      <small>You can also open a matching object → Label → Design.</small>
       <details class="ms-auto"><summary>Delete design</summary>
         <button class="btn btn-danger" name="action" value="delete" formnovalidate>Confirm deletion</button>
       </details>
@@ -177,20 +198,7 @@
   {% endif %}
 </form>
 <div class="row g-3">
-  <div class="col-lg-7">
-    <div class="card">
-      <div class="card-header"><h2 class="card-title">Saved designs</h2></div>
-      <div class="list-group list-group-flush">
-        {% for design in designs %}
-          <a class="list-group-item list-group-item-action" href="{% url 'plugins:netbox_ptouch:edit_design' design.pk %}">
-            <strong>{{ design.name|default:"Default" }}</strong> · {{ design.object_type }} ·
-            {{ design.get_tape_width_display }} · {{ design.get_layout_display }}
-          </a>
-        {% empty %}<p class="card-body">All labels use the built-in designs.</p>{% endfor %}
-      </div>
-    </div>
-  </div>
-  <div class="col-lg-5">
+  <div class="col-lg-6">
     <form class="card" id="global-logo" method="post" enctype="multipart/form-data" action="{% url 'plugins:netbox_ptouch:designs' %}">
       {% csrf_token %}
       <div class="card-header"><h2 class="card-title">Global logo · all labels</h2></div>

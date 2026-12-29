@@ -79,7 +79,8 @@ users who should manage designs and the logo globally. Printing with a saved des
 
 Open **P-touch → Label designs** and choose the NetBox object type, tape and layout. Choose Standard for ordinary
 objects, Flag or Wrap around for cables. Leave the design name empty to set the default for this combination.
-Give special designs a name to offer them in the print dialog. Deleting a default restores the built-in layout.
+Give special designs a name to offer them in the print dialog. Open **Saved designs** in the header to edit one.
+Deleting a default restores the built-in layout.
 
 #### Example: device name, asset tag and serial number as a QR code
 
@@ -93,22 +94,28 @@ Give special designs a name to offer them in the print dialog. Deleting a defaul
    You can also encode the NetBox object URL, another field, or custom text. An empty value or a QR code that
    does not fit is omitted with a warning. A custom QR source never silently changes to another value.
 6. Save the design. With a real preview object selected, click **Print saved design** to open the print dialog
-   with the matching tape and design. Alternatively open the device, click **Label**, select the tape and design.
+   with the matching tape and design. Printing leaves the editor open and uses the saved version.
+   Alternatively open the device, click **Label** and choose a design. The tape and layout adjust to match.
 
-Add more fields, static text or lines as needed. Visible active custom fields appear under **Custom**. The field
+Select a text box and click **Change to NetBox field** to keep its position and styling while replacing the text.
+Use **Change to text** to freeze a preview value as literal text. Visible custom fields appear under **Custom**. The field
 list depends on the object type. For example, a device can use its site, location, rack, manufacturer or primary IP.
+Choose **Primary IPv4 · Address only** for `192.0.2.12` or **Address with prefix** for `192.0.2.12/24`.
 To preview and print linked data, the user must be able to view the linked record. Sample data is illustrative.
 Verify real values in the preview, especially before printing on narrow tape.
 
 Drag elements to move them, resize with the blue corner or enter measurements in mm. The positions are stored
 relative to the printable area. Arrow keys move the selected element and Shift + arrows resize it.
 Use **Arrange** to stack fields, **Undo** to revert a change and the element menu to select overlapping boxes.
+If there is no space for a new element, the editor splits a suitable row or rearranges the boxes.
+**Undo** restores the previous layout and selection.
 Font height is a maximum, and text shrinks to fit. Logos and QR codes stay square inside their boxes.
 
 For a cable, select **Cable · dcim.cable**. **End A** and **End B** include the device and port. Set the cable diameter
 for preview and direct printing. Opening the label from the cable page uses the configured default diameter.
 A flag repeats one face on each side of the cable. A wrap repeats the block as space
-allows. Its height is limited by the configured maximum and the available circumference.
+allows. Its height is limited by the configured maximum and the available circumference. Long text can wrap
+at spaces inside its box. The preview warns when the fitted line height falls below 1.6 mm.
 
 **Automatic layout** retains the original title and two detail lines. Here `{name}` is the display name,
 `{line1}` and `{line2}` are the model and prefixed serial number for devices, or the two ends of a cable.

@@ -32,7 +32,8 @@ SAMPLES = {
     'display': 'SW-01 (INV-123)', 'name': 'SW-01', 'label': 'C-101', 'serial': '12345', 'asset_tag': 'INV-123',
     'site': 'Campus', 'location': 'Basement', 'description': 'Access switch', 'device_type.model': 'Model 24',
     'device_type.manufacturer': 'Manufacturer', 'role': 'Switch', 'primary_ip4': '192.0.2.1/24',
-    'primary_ip6': '2001:db8::1/64', 'rack': 'Rack 01', 'id': '1',
+    'primary_ip6': '2001:db8::1/64', 'oob_ip': '192.0.2.2/24', 'address': '192.0.2.1/24',
+    'rack': 'Rack 01', 'id': '1',
 }
 
 
@@ -76,6 +77,7 @@ class LabelFields:
         self.names = {'display': 'Display name', 'url': 'NetBox object URL', 'id': 'Object ID'}
         self.custom = {}
         self.paths = {}
+        self.hosts = {}
         if model is Cable:
             self.names.update(end_a='End A · device and port', end_b='End B · device and port')
         fields = {field.name: field for field in model._meta.fields}
@@ -83,12 +85,20 @@ class LabelFields:
             if name in fields and not fields[name].is_relation:
                 self.names[name] = NAMES.get(name, str(fields[name].verbose_name).capitalize())
                 self.paths[name] = (name,)
+                if name == 'address' and model._meta.label_lower == 'ipam.ipaddress':
+                    self.names[name] = 'Address with prefix'
+                    self.names['ip'] = 'Address only'
+                    self.hosts['ip'] = name
         for key in RELATIONS:
             field = fields.get(key)
             if not isinstance(field, ForeignKey) or not issubclass(field.related_model, NetBoxModel):
                 continue
             title = NAMES.get(key, str(field.verbose_name).capitalize())
-            self.names[key] = title
+            is_ip = field.related_model._meta.label_lower == 'ipam.ipaddress'
+            if is_ip:
+                self.names[f'{key}.ip'] = f'{title} · Address only'
+                self.hosts[f'{key}.ip'] = f'{key}.address'
+            self.names[key] = f'{title} · Display with prefix' if is_ip else title
             self.paths[key] = (key,)
             for child in field.related_model._meta.fields:
                 if child.name in ('name', 'model', 'serial', 'asset_tag', 'description', 'address', 'slug', 'facility'):
@@ -99,6 +109,8 @@ class LabelFields:
                 source = f'{key}.{child.name}'
                 self.paths[source] = (key, child.name)
                 self.names[source] = f'{title} · {NAMES.get(child.name, str(child.verbose_name).capitalize())}'
+                if is_ip and child.name == 'address':
+                    self.names[source] = f'{title} · Address with prefix'
         for field in CustomField.objects.get_for_model(model):
             if field.ui_visible != CustomFieldUIVisibleChoices.HIDDEN:
                 key = f'cf.{field.name}'
@@ -186,6 +198,9 @@ class LabelValues:
     def read(self, source):
         if source not in self.catalog.names:
             raise LabelError('A selected field is no longer available. Edit this design.')
+        if source in self.catalog.hosts:
+            address = self.read(self.catalog.hosts[source])
+            return str(address).partition('/')[0] if address else ''
         if source in ('end_a', 'end_b'):
             return self.original.lines[int(source == 'end_b')]
         if self.obj is None:
@@ -193,6 +208,8 @@ class LabelValues:
                 return self.original.codes[0]
             if source == 'display':
                 return self.original.name
+            if source.endswith('.address'):
+                return SAMPLES.get(source.split('.')[0], SAMPLES['address'])
             return SAMPLES.get(source, self.catalog.names[source])
         if source == 'url':
             return self.base + self.obj.get_absolute_url()

@@ -26,9 +26,9 @@ from .design_fields import LabelFields, LabelValues, check_cable, preview_choice
 from .labels import (
     FAMILIES,
     LAYOUTS,
+    MIN_LINE_HEIGHT,
     MIN_WRAP_WIDTH,
     MM_PER_INCH,
-    TAPES,
     WRAP,
     LabelError,
     apply_design,
@@ -71,19 +71,28 @@ def layer_info(label, model, tape_width, shape, images=True):
     width, height = visual_size(label, model, tape_width, shape.get('layout'), shape.get('diameter'))
     mm = FAMILIES[model].dpi / MM_PER_INCH
     layers, warnings, qr_values = {}, [], []
-    for key, _, _, layer in visual_layers(label, width, height, mm):
+    wrap = shape.get('layout') == WRAP
+    small_text = set()
+    for key, _, _, layer in visual_layers(label, width, height, mm, wrap=wrap):
         layers[key] = None
+        if layer.info.get('line_height', MIN_LINE_HEIGHT) < MIN_LINE_HEIGHT:
+            small_text.add(key)
         if images:
             output = io.BytesIO()
             ImageOps.invert(layer).save(output, 'PNG')
             layers[key] = base64.b64encode(output.getvalue()).decode()
+    number = 0
     for index, item in enumerate(label.elements or ()):
         if item['type'] == 'logo' and not label.logo:
             continue
+        number += 1
         if str(index) not in layers:
             kind = 'QR code' if item['type'] == 'qr' else item['type'].capitalize()
             reason = 'empty value' if not item['value'] and item['type'] in ('qr', 'field', 'text') else 'box too small'
-            warnings.append(f'{kind} {index + 1} omitted ({reason}).')
+            warnings.append(f'{kind} {number} omitted ({reason}).')
+        elif str(index) in small_text:
+            tip = 'Try Arrange or enlarge the box.' if wrap else 'Enlarge the box or shorten the text.'
+            warnings.append(f'Text in element {number} is smaller than {MIN_LINE_HEIGHT} mm. {tip}')
         elif item['type'] == 'qr':
             qr_values.append(item['value'])
     return dict(layers=layers, w=width, h=height, mm=mm, warnings=warnings, qr_values=qr_values,
@@ -263,28 +272,31 @@ class LabelView(PermissionRequiredMixin, View):
             chosen = request.GET.get('tape_width', '')
             tape_width = next((width for width in tapes if str(width) == chosen), None) or (
                 status.tape_width if status and status.tape_width in tapes else printer.tape_width)
+            available = list(LabelDesign.objects.filter(
+                object_type=self.object._meta.label_lower, tape_width__in=tapes).exclude(name=''))
+            selected = next((item for item in available if str(item.pk) == request.GET.get('design')), None)
+            switch = selected if request.GET.get('choose_design') else None
+            if switch:
+                tape_width = switch.tape_width
             initial['tape_width'] = tape_width
             shape = self.get_shape(request, tape_width) if self.is_cable else {}
+            if switch and self.is_cable:
+                shape['layout'] = switch.layout
             initial |= shape
             context['problem'] = find_problem(status, tape_width)
             designs = self.designs(tape_width, shape.get('layout'))
-            custom = list(designs.exclude(name=''))
-            selected = next((item.pk for item in custom if str(item.pk) == request.GET.get('design')), None)
+            custom, others = [], []
+            for item in available:
+                if item.tape_width == tape_width and item.layout == shape.get('layout', 'plain'):
+                    custom.append(item)
+                else:
+                    others.append(item)
+            selected = selected.pk if selected in custom else None
             if saved := preview_id(request.GET.get('saved')):
                 expected = designs.filter(pk=saved).first()
                 if not expected or (expected.name and selected != saved):
                     context['problem'] = 'This printer or tape does not support the selected design.'
-            context.update(designs=custom, selected=selected)
-            if self.is_cable and tape_width >= MIN_WRAP_WIDTH:
-                other_layout = next(key for key in LAYOUTS if key != shape['layout'])
-                if self.designs(tape_width, other_layout).exclude(name='').exists():
-                    context['other_layout'] = LAYOUTS[other_layout]
-            context['other_tapes'] = [
-                TAPES[width] for width in LabelDesign.objects.filter(
-                    object_type=self.object._meta.label_lower, tape_width__in=tapes
-                ).exclude(name='').exclude(tape_width=tape_width).order_by(
-                    'tape_width').values_list('tape_width', flat=True).distinct()
-            ]
+            context.update(designs=custom, other_designs=others, selected=selected)
             try:
                 label = self.get_label(request, designs, selected)
                 context |= preview(label, printer.model, tape_width, shape)
@@ -312,6 +324,7 @@ class LabelView(PermissionRequiredMixin, View):
     def post(self, request):
         printer = self.find_printer(request.POST.get('printer'))
         form = forms.PrintLabelForm(request.POST, printers=self.printers, printer=printer, cable=self.is_cable)
+        success = False
         if form.is_valid():
             request.session[forms.LAST_PRINTER] = printer.pk
             data = form.cleaned_data
@@ -320,12 +333,16 @@ class LabelView(PermissionRequiredMixin, View):
                 label = self.get_label(request, designs, data['design'])
                 print_label(printer, label, data['tape_width'], data['copies'], data.get('layout'),
                             data.get('diameter'))
-                messages.success(request, f'Label sent to {printer}')
+                success = True
+                message = f'Label sent to {printer}'
             except LabelError as error:
-                messages.error(request, f'Label not printed: {error}')
+                message = f'Label not printed: {error}'
         else:
             problems = '; '.join(message for field in form.errors.values() for message in field)
-            messages.error(request, f'Label not printed: {problems}')
+            message = f'Label not printed: {problems}'
+        if request.headers.get('Accept') == 'application/json':
+            return JsonResponse({'success': success, 'message': message})
+        messages.add_message(request, messages.SUCCESS if success else messages.ERROR, message)
         return redirect(self.object.get_absolute_url())
 
 

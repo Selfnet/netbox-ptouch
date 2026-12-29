@@ -1,6 +1,7 @@
 {% load helpers l10n %}
 {% url 'plugins:netbox_ptouch:label' app_label=object|meta:'app_label' model=object|meta:'model_name' pk=object.pk as url %}
-<form method="post" action="{{ url }}">
+<form method="post" action="{{ url }}" id="label-print-form" hx-sync="this:replace"
+      hx-disabled-elt="#label-print-form button[type=submit]">
   {% csrf_token %}
   <div class="modal-header">
     <h5 class="modal-title">Label: {{ object }}</h5>
@@ -25,8 +26,8 @@
           <label class="form-label" for="{{ form.copies.id_for_label }}">{% if form.layout.value == "flag" %}Flags{% else %}{{ form.copies.label }}{% endif %}</label>
           {{ form.copies }}
         </div>
-        {% if designs %}
-          <div class="col-12" hx-get="{{ url }}" hx-target="#htmx-modal-content" hx-trigger="change"
+        {% if designs or other_designs %}
+          <div class="col-12" hx-get="{{ url }}?choose_design=1" hx-target="#htmx-modal-content" hx-trigger="change"
                hx-include="closest form" hx-params="printer,tape_width,copies,layout,diameter,design">
             <label class="form-label" for="id_label_design">Design</label>
             <select class="form-select no-ts" name="design" id="id_label_design">
@@ -36,11 +37,13 @@
                   {{ design.name }}
                 </option>
               {% endfor %}
+              {% for design in other_designs %}
+                <option value="{{ design.pk|unlocalize }}">{{ design.name }} · {{ design.get_tape_width_display }} · {{ design.get_layout_display }}</option>
+              {% endfor %}
             </select>
+            {% if other_designs %}<small>Selecting a design sets its tape and layout.</small>{% endif %}
           </div>
         {% endif %}
-        {% if other_layout %}<small>More designs are available with the {{ other_layout }} layout.</small>{% endif %}
-        {% if other_tapes %}<small>Other designs are available on {{ other_tapes|join:", " }} tape.</small>{% endif %}
         {% if form.layout and printer %}
           <div class="col-md-6" hx-get="{{ url }}" hx-target="#htmx-modal-content" hx-trigger="change"
                hx-include="closest form" hx-params="printer,tape_width,copies,layout,diameter,design">

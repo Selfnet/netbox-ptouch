@@ -48,7 +48,7 @@ class PrintLabelForm(forms.Form):
                                      widget=forms.Select(attrs={'class': 'form-select'}))
     tape_width = forms.TypedChoiceField(coerce=int, label='Tape', widget=forms.Select(attrs={'class': 'form-select'}))
     copies = forms.IntegerField(min_value=1, max_value=MAX_COPIES, label='Labels',
-                                widget=forms.NumberInput(attrs={'class': 'form-control'}))
+                                widget=forms.NumberInput(attrs={'class': 'form-control', 'hx-preserve': 'true'}))
 
     layout = forms.ChoiceField(choices=LAYOUTS.items, label='Layout',
                                widget=forms.Select(attrs={'class': 'form-select'}))

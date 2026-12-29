@@ -18,7 +18,7 @@ from PIL import Image, ImageChops
 
 from dcim.models import Cable, Device, DeviceRole, DeviceType, Interface, Location, Manufacturer, Site
 from extras.models import CustomField
-from ipam.models import VLAN
+from ipam.models import VLAN, IPAddress
 from users.models import ObjectPermission
 
 from netbox_ptouch import PTouchConfig
@@ -613,7 +613,7 @@ class PrintTest(TestCase):
         edit = reverse('plugins:netbox_ptouch:edit_design', args=[design.pk])
         self.assertEqual(self.client.post(edit, data | {'name': 'Special'}).status_code, 302)
         self.assertIn('Special', self.dialog())
-        self.assertNotIn('Special', self.dialog(tape_width=18))
+        self.assertIn('Special · 12 mm · Flag', self.dialog(tape_width=18))
         self.assertContains(self.send(design=design.pk, tape_width=18), 'design unavailable')
         with FakePrinter() as fake:
             self.allowed['127.0.0.1'].append(fake.port)
@@ -687,6 +687,63 @@ class PrintTest(TestCase):
             self.assertIn('image', response.json())
         boxes['title'][0] = 900
         self.assertIn('error', self.client.post(url, data | {'boxes': json.dumps(boxes)}).json())
+
+    def test_switch_design_updates_tape_and_layout(self):
+        design = LabelDesign.objects.create(object_type='dcim.cable', layout=WRAP, tape_width=24, name='Wrap')
+        html = self.dialog(tape_width=12, layout=FLAG, copies=1, design=design.pk, choose_design=1)
+        self.assertInHTML('<option value="24" selected>24 mm</option>', html)
+        self.assertInHTML('<option value="wrap" selected>Wrap around</option>', html)
+        self.assertInHTML(f'<option value="{design.pk}" selected>Wrap</option>', html)
+        self.assertRegex(html, 'name="copies" value="1"[^>]+hx-preserve="true"')
+        self.assertContains(self.send(design=design.pk), 'design unavailable')
+
+    def test_editor_print_result(self):
+        self.client.force_login(self.admin)
+        data = dict(printer=self.printer.pk, tape_width=12, copies=1, layout=FLAG, diameter=6)
+        with mock.patch('netbox_ptouch.views.print_label') as send:
+            response = self.client.post(self.url(self.cable), data, HTTP_ACCEPT='application/json')
+            self.assertTrue(response.json()['success'])
+            response = self.client.post(self.url(self.cable), data | {'copies': 0}, HTTP_ACCEPT='application/json')
+            self.assertFalse(response.json()['success'])
+            send.assert_called_once()
+
+    def test_ip_address_sources(self):
+        obj = self.ports[0].device
+        obj.primary_ip4 = IPAddress.objects.create(address='192.0.2.12/24', assigned_object=self.ports[0])
+        obj.primary_ip6 = IPAddress.objects.create(address='2001:db8::1/64', assigned_object=self.ports[0])
+        obj.save()
+        self.client.force_login(self.admin)
+        url = reverse('plugins:netbox_ptouch:designs')
+
+        def live(*sources):
+            items = [dict(type='qr', source=source, box=[0, 0, 1000, 1000]) for source in sources]
+            return self.client.post(url, dict(
+                object_type='dcim.device', tape_width=24, layout='plain', title='{name}', preview_object=obj.pk,
+                title_height=4, line_height=2, action='live', elements=json.dumps(items))).json()
+
+        self.assertEqual(live('primary_ip4.ip', 'primary_ip4.address', 'primary_ip6.ip', 'oob_ip.ip')['values'],
+                         ['192.0.2.12', '192.0.2.12/24', '2001:db8::1', ''])
+        permission = ObjectPermission.objects.create(name='designs', actions=['design'])
+        permission.object_types.add(ContentType.objects.get_for_model(LabelPrinter))
+        permission.users.add(self.user)
+        self.client.force_login(self.user)
+        self.assertEqual(live('name')['values'], ['sw-a'])
+        self.assertIn('error', live('primary_ip4.ip'))
+
+    def test_wrap_text_readability(self):
+        self.client.force_login(self.admin)
+        url = reverse('plugins:netbox_ptouch:designs')
+        item = dict(type='field', source='end_a', box=[0, 550, 1000, 450])
+        data = dict(object_type='dcim.cable', tape_width=24, layout=WRAP, diameter=8, title='{name}',
+                    title_height=4, line_height=2, preview_object=self.cable.pk, action='live')
+        live = self.client.post(url, data | dict(elements=json.dumps([item]))).json()
+        self.assertEqual(live['warnings'], [])
+        item['box'] = [0, 0, 200, 200]
+        hidden = dict(type='logo', box=[0, 0, 100, 100])
+        small = self.client.post(url, data | dict(elements=json.dumps([hidden, item]))).json()
+        self.assertIn('element 1 is smaller than', small['warnings'][0])
+        flag = self.client.post(url, data | dict(layout=FLAG, elements=json.dumps([item | {'size': 1}]))).json()
+        self.assertIn('element 1 is smaller than', flag['warnings'][0])
 
     def test_device_element_sources_and_printed_output(self):
         obj = self.ports[0].device

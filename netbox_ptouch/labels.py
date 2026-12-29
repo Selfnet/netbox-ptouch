@@ -227,7 +227,7 @@ def _split_all(lines):
     return [part for line in lines for part in _split(line)]
 
 
-def _element_image(item, label, width, height, mm):
+def _element_image(item, label, width, height, mm, wrap=False):
     kind, text = item['type'], item['value']
     size = item.get('size', 0)
     if kind == 'logo':
@@ -246,10 +246,33 @@ def _element_image(item, label, width, height, mm):
     family, bold = item.get('font', 'lato'), item.get('bold', False)
     limit = min(height, max(1, round(size * mm))) if size else height
     text = ' '.join(text.splitlines())
-    return _draw_line(text, _fit(text, limit, width, bold, family), bold, family)
+    best = _fit(text, limit, width, bold, family)
+    lines = [text]
+    if wrap and _measure(text, best, bold, family)[1] < LINE_HEIGHT * mm:
+        # Try two to four lines at word boundaries without splitting port numbers.
+        parts = lines
+        for _ in range(2):
+            split = _split_all(parts)
+            if split == parts:
+                break
+            parts = split
+            row = min(limit, height // len(parts))
+            fit = min(_fit(part, row, width, bold, family) for part in parts)
+            if fit > best:
+                best, lines = fit, parts
+    images = [_draw_line(line, best, bold, family) for line in lines]
+    if len(images) == 1:
+        return images[0]
+    block = Image.new('L', (width, sum(image.height for image in images)))
+    for i, image in enumerate(images):
+        space = width - image.width
+        offset = {'left': 0, 'right': space}.get(item.get('align'), space // 2)
+        block.paste(image, (offset, i * image.height))
+    block.info['line_height'] = images[0].height
+    return block
 
 
-def _element_layers(label, width, height, mm):
+def _element_layers(label, width, height, mm, wrap):
     for index, item in enumerate(label.elements):
         x, y, w, h = item['box']
         left, top = round(x * width / 1000), round(y * height / 1000)
@@ -257,20 +280,22 @@ def _element_layers(label, width, height, mm):
         dy = round((y + h) * height / 1000) - top
         if min(dx, dy) < 1:
             continue
-        image = _element_image(item, label, dx, dy, mm)
+        image = _element_image(item, label, dx, dy, mm, wrap)
         if image is None or image.width > dx or image.height > dy:
             continue
         layer = Image.new('L', (dx, dy))
+        if item['type'] in ('field', 'text'):
+            layer.info['line_height'] = image.info.get('line_height', image.height) / mm
         space = dx - image.width
         offset = {'left': 0, 'right': space}.get(item.get('align'), space // 2)
         layer.paste(image, (offset, (dy - image.height) // 2))
         yield str(index), left, top, layer
 
 
-def visual_layers(label, width, height, mm):
+def visual_layers(label, width, height, mm, wrap=False):
     """Render each element inside its box, in thousandths of the printable area."""
     if label.elements:
-        yield from _element_layers(label, width, height, mm)
+        yield from _element_layers(label, width, height, mm, wrap)
         return
     texts = dict(zip(('title', 'line1', 'line2'), (label.name, *label.lines), strict=False))
     for key, (x, y, w, h) in label.boxes.items():
@@ -298,9 +323,9 @@ def visual_layers(label, width, height, mm):
         yield key, left, top, layer
 
 
-def _visual_block(label, width, height, mm):
+def _visual_block(label, width, height, mm, wrap=False):
     block = Image.new('L', (width, height))
-    for _, x, y, layer in visual_layers(label, width, height, mm):
+    for _, x, y, layer in visual_layers(label, width, height, mm, wrap):
         area = block.crop((x, y, x + layer.width, y + layer.height))
         block.paste(ImageChops.lighter(area, layer), (x, y))
     return block
@@ -352,7 +377,7 @@ def _draw_block(label, height, mm):
 def _draw_wrapped_block(label, width, height, mm):
     """Lines along the cable, None if they do not fit into this height around it"""
     if label.boxes or label.elements:
-        return _visual_block(label, width, min(height, round(label.length * mm)), mm)
+        return _visual_block(label, width, min(height, round(label.length * mm)), mm, wrap=True)
     minimum, gap = MIN_LINE_HEIGHT * mm, round(GAP * mm)
     logo = _logo(label, max(1, int(min(width / 4, height / 2, 6 * mm))))
     if logo:

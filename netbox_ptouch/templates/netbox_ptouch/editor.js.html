@@ -55,7 +55,8 @@
 
   function remember() {
     dirty=true;
-    history.push(JSON.stringify({items,arranged}));
+    $('placement-info').textContent='';
+    history.push(JSON.stringify({items,arranged,selected}));
     if (history.length > 30) history.shift();
     $('undo').disabled = false;
   }
@@ -87,6 +88,7 @@
       nodes[i].setAttribute('aria-label',label(item));
     });
     picker.value = selected;
+    $('selection').textContent=active()?label(active()):'';
   }
   function currentValue() {
     const item = active();
@@ -98,15 +100,22 @@
     picker.value = index;
     nodes.forEach((node,i)=>node.classList.toggle('active',i===index));
     const item = active();
+    $('selection').textContent=item?label(item):'';
     $('controls').hidden = !item;
     $('duplicate').disabled = $('remove').disabled = !item || item.type==='logo';
     if (!item) return;
     const qr = item.type==='qr', field = item.type==='field', text = item.type==='text';
+    $('convert').hidden=!text && !field;
+    $('convert').textContent=text?'Change to NetBox field':'Change to text';
     $('source-wrap').hidden = !qr && !field;
     $('source-label').textContent = qr ? 'QR content' : 'NetBox field';
     $('source').replaceChildren();
     if (qr) $('source').add(new Option('Custom text or URL','literal'));
-    for (const {key,name} of fields) $('source').add(new Option(name,key));
+    for (const {key,name} of fields) {
+      // Keep old display sources selectable on existing IP elements.
+      if(key!==item.source && sourceName(key+'.ip'))continue;
+      $('source').add(new Option(name,key));
+    }
     $('source').value = item.source || '';
     $('literal-wrap').hidden = !text && !(qr && item.source==='literal');
     $('affixes').hidden = !field && !(qr && item.source!=='literal');
@@ -145,12 +154,16 @@
       node.addEventListener('pointerdown',event=>{
         if (event.button !== 0 || drag) return;
         select(i);
-        remember();
         node.setPointerCapture(event.pointerId);
         drag = {id:event.pointerId,x:event.clientX,y:event.clientY,box:item.box,resize:event.target.tagName==='SPAN'};
       });
       node.addEventListener('pointermove',event=>{
         if (drag?.id !== event.pointerId) return;
+        if (!drag.moved) {
+          if(event.clientX===drag.x && event.clientY===drag.y)return;
+          remember();
+          drag.moved=true;
+        }
         const rect = board.getBoundingClientRect();
         move(i,drag.box,(event.clientX-drag.x)*1000/rect.width,(event.clientY-drag.y)*1000/rect.height,drag.resize);
       });
@@ -171,19 +184,21 @@
     $('undo').disabled = !history.length;
     update();
   }
-  // Stack text and dividers beside square codes until a box is moved by hand.
+  // On a wrap, use the whole tape width for text below the codes.
   function arrange() {
     const codes=items.filter(item=>item.type==='qr');
     const rows=items.filter(item=>!['logo','qr'].includes(item.type));
     const logo=items.find(item=>item.type==='logo');
     if(logo)logo.box=reserve().box;
     const start=hasLogo?160:15;
-    const codeWidth=Math.min(layout.value==='wrap'?520:240,Math.floor((rows.length?610:980-start)/Math.max(1,codes.length)));
-    const left=start+codes.length*codeWidth;
-    const unit=960/Math.max(1,rows.reduce((n,item)=>n+(item.type==='line'?0.25:1),0));
+    const stack=layout.value==='wrap' && codes.length && rows.length;
+    const available=rows.length&&!stack?610:985-start;
+    const codeWidth=Math.min(layout.value==='wrap'?970:240,Math.floor(available/Math.max(1,codes.length)));
+    const left=stack?start:start+codes.length*codeWidth;
+    let top=stack?555:20;
+    const unit=(980-top)/Math.max(1,rows.reduce((n,item)=>n+(item.type==='line'?0.25:1),0));
     if(codeWidth<30 || unit<20)return;
-    codes.forEach((item,i)=>{item.box=[start+i*codeWidth,10,codeWidth-20,980];});
-    let top=20;
+    codes.forEach((item,i)=>{item.box=[start+i*codeWidth,10,codeWidth-20,stack?520:980];});
     for(const item of rows){
       const step=item.type==='line'?0.25*unit:unit;
       if(item.type==='line')item.axis='horizontal';
@@ -193,11 +208,43 @@
     arranged=true;
   }
   $('arrange').onclick=()=>{remember();arrange();rebuild(selected);};
+  function freeBox(item) {
+    const [, ,w,h]=item.box;
+    const boxes=items.filter(visible).map(other=>other.box);
+    const xs=[10,...boxes.map(([x,,width])=>x+10+width)];
+    const ys=[10,...boxes.map(([,y,,height])=>y+10+height)];
+    for(const y of ys) for(const x of xs) {
+      if(x+w>1000 || y+h>1000)continue;
+      if(boxes.every(([a,b,c,d])=>x>=a+c || y>=b+d || x+w<=a || y+h<=b))return [x,y,w,h];
+    }
+  }
+  // Split one row rather than moving unrelated elements in a custom layout.
+  function splitRow(item) {
+    if(!['field','text'].includes(item.type))return;
+    const rows=items.filter(other=>['field','text'].includes(other.type) &&
+      other.box[2]>=400 && other.box[3]*dimensions[1]/1000>=3.5);
+    const row=rows.includes(active())?active():rows.at(-1);
+    if(!row)return;
+    const [x,y,w,h]=row.box;
+    const top=Math.floor((h-10)/2);
+    row.box=[x,y,w,top];
+    return [x,y+top+10,w,h-top-10];
+  }
   function add(item) {
     remember();
+    let box;
+    if(!arranged) {
+      box=freeBox(item);
+      if(!box) {
+        box=splitRow(item);
+        $('placement-info').textContent=box?'Split a row to fit the new element. Undo restores the previous layout.':
+          'Made room by arranging the elements. Undo restores the previous layout.';
+      }
+    }
     const index=item.type==='line' && selected>=0 ? selected+1 : items.length;
     items.splice(index,0,item);
-    if(arranged)arrange();
+    if(box)item.box=box;
+    else arrange();
     rebuild(index);
   }
   form.querySelectorAll('[data-add]').forEach(button=>button.onclick=()=>{
@@ -217,13 +264,34 @@
     if(type==='field'||type==='qr') $('source').focus();
   });
   picker.onchange=()=>{select(+picker.value); nodes[selected]?.focus();};
+  $('convert').onclick=()=>{
+    const item=active();
+    remember();
+    if(item.type==='text'){
+      item.type='field';
+      item.source='display';
+      delete item.text;
+    }else{
+      item.type='text';
+      item.text=lastValues[selected] || 'Text';
+      delete item.source;
+      delete item.prefix;
+      delete item.suffix;
+    }
+    rebuild(selected);
+    if(item.type==='field')$('source').focus();
+    else $('literal').select();
+  };
   $('remove').onclick=()=>{remember();items.splice(selected,1);if(arranged)arrange();rebuild();};
   $('duplicate').onclick=()=>{
     const item=structuredClone(active());
     item.box[1]=Math.min(1000-item.box[3],item.box[1]+item.box[3]+10);
     add(item);
   };
-  $('undo').onclick=()=>{if(history.length){({items,arranged}=JSON.parse(history.pop()));rebuild();}};
+  $('undo').onclick=()=>{
+    $('placement-info').textContent='';
+    if(history.length){({items,arranged,selected}=JSON.parse(history.pop()));rebuild(selected);}
+  };
   $('clear').onclick=()=>{remember();items=hasLogo?[reserve()]:[];arranged=true;rebuild();};
   $('controls').addEventListener('input',event=>{
     const el=event.target, key=el.id, item=active();
@@ -307,6 +375,7 @@
       $('open-print').disabled=!previewObject.value || objectType.value!==initialType;
       $('open-print').title=$('open-print').disabled ? 'Select a preview object of the saved type.' :
         'Uses the last saved design. Save your changes before printing.';
+      $('print-help').textContent=$('open-print').disabled ? $('open-print').title : '';
     }
     if(visual && active() && ['field','qr'].includes(active().type)) $('current-value').textContent='Loading value…';
     $('save-design').disabled=blank;
@@ -366,6 +435,40 @@
     lookupTimer=setTimeout(()=>sources(false,true),260);
   };
   const initialType=objectType.value;
+  $('saved-designs').addEventListener('click',event=>{
+    const link=event.target.closest('a');
+    if(!link)return;
+    const url=new URL(link.href);
+    url.search='';
+    if(link.dataset.type===objectType.value && previewObject.value) {
+      url.searchParams.set('preview_object',previewObject.value);
+      if(cable())url.searchParams.set('diameter',$('diameter').value);
+    }
+    link.href=url;
+  });
+  // Keep the editor and any unsaved changes alive while printing the saved version.
+  $('htmx-modal-content')?.addEventListener('submit',async event=>{
+    const dialog=event.target;
+    if(dialog.id!=='label-print-form')return;
+    event.preventDefault();
+    const submit=dialog.querySelector('[type=submit]');
+    if(submit.disabled)return;
+    submit.disabled=true;
+    const status=$('print-result');
+    status.hidden=true;
+    const data=new FormData(dialog);
+    let result;
+    try {
+      const response=await fetch(dialog.action,{method:'POST',body:data,headers:{Accept:'application/json'}});
+      result=await response.json();
+    } catch {
+      result={message:'Print status unknown. Check the printer before trying again.'};
+    }
+    if(dialog.isConnected)dialog.querySelector('[data-bs-dismiss="modal"]').click();
+    status.textContent=result.message;
+    status.className='alert mb-0 '+(result.success?'alert-success':'alert-danger');
+    status.hidden=false;
+  });
   let lastType=initialType;
   form.addEventListener('input',event=>{
     const el=event.target;
@@ -390,9 +493,9 @@
     if (el===tape && tape.value==='36' && !$('printer-model').value.startsWith('PT-P9')) $('printer-model').value='PT-P900W';
     update();
   });
-  // NetBox search widgets use Enter to accept a match. Never treat it as Save.
+  // A native select can implicitly submit the first save button on Enter.
   form.addEventListener('keydown',event=>{
-    if(event.key==='Enter' && event.target.tagName==='INPUT') event.preventDefault();
+    if(event.key==='Enter' && event.target.matches('input, select'))event.preventDefault();
   });
   form.addEventListener('submit',event=>{
     if(event.submitter?.value==='delete')return;
