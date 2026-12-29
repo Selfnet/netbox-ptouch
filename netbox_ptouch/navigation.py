@@ -11,6 +11,8 @@ menu = PluginMenu(
                 buttons=[PluginMenuButton(
                     link='plugins:netbox_ptouch:labelprinter_add', title='Add', icon_class='mdi mdi-plus-thick',
                     permissions=['netbox_ptouch.add_labelprinter'])]),
+            PluginMenuItem(link="plugins:netbox_ptouch:designs", link_text="Label designs",
+                           permissions=["netbox_ptouch.design_labelprinter"]),
         )),
     ),
 )

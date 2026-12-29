@@ -22,17 +22,33 @@
           {{ form.tape_width }}
         </div>
         <div class="col-md-2">
-          <label class="form-label" for="{{ form.copies.id_for_label }}">{{ form.copies.label }}</label>
+          <label class="form-label" for="{{ form.copies.id_for_label }}">{% if form.layout.value == "flag" %}Flags{% else %}{{ form.copies.label }}{% endif %}</label>
           {{ form.copies }}
         </div>
+        {% if designs %}
+          <div class="col-12" hx-get="{{ url }}" hx-target="#htmx-modal-content" hx-trigger="change"
+               hx-include="closest form" hx-params="printer,tape_width,copies,layout,diameter,design">
+            <label class="form-label" for="id_label_design">Design</label>
+            <select class="form-select no-ts" name="design" id="id_label_design">
+              <option value="">Default</option>
+              {% for design in designs %}
+                <option value="{{ design.pk|unlocalize }}"{% if design.pk == selected %} selected{% endif %}>
+                  {{ design.name }}
+                </option>
+              {% endfor %}
+            </select>
+          </div>
+        {% endif %}
+        {% if other_layout %}<small>More designs are available with the {{ other_layout }} layout.</small>{% endif %}
+        {% if other_tapes %}<small>Other designs are available on {{ other_tapes|join:", " }} tape.</small>{% endif %}
         {% if form.layout and printer %}
           <div class="col-md-6" hx-get="{{ url }}" hx-target="#htmx-modal-content" hx-trigger="change"
-               hx-include="closest form" hx-params="printer,tape_width,copies,layout,diameter">
+               hx-include="closest form" hx-params="printer,tape_width,copies,layout,diameter,design">
             <label class="form-label" for="{{ form.layout.id_for_label }}">{{ form.layout.label }}</label>
             {{ form.layout }}
           </div>
           <div class="col-md-6" hx-get="{{ url }}" hx-target="#htmx-modal-content" hx-trigger="change"
-               hx-include="closest form" hx-params="printer,tape_width,copies,layout,diameter">
+               hx-include="closest form" hx-params="printer,tape_width,copies,layout,diameter,design">
             <label class="form-label" for="{{ form.diameter.id_for_label }}">{{ form.diameter.label }}</label>
             {{ form.diameter }}
           </div>
@@ -45,7 +61,7 @@
           <div class="alert alert-danger d-flex align-items-center justify-content-between" role="alert">
             <span><i class="mdi mdi-alert"></i> {{ problem }}</span>
             <button type="button" class="btn btn-sm" hx-get="{{ url }}" hx-target="#htmx-modal-content"
-                    hx-include="closest form" hx-params="printer,tape_width,copies,layout,diameter">Check again</button>
+                    hx-include="closest form" hx-params="printer,tape_width,copies,layout,diameter,design">Check again</button>
           </div>
         {% elif not status %}
           <div class="alert alert-warning" role="alert">
@@ -57,7 +73,9 @@
         {% else %}
           <img src="data:image/png;base64,{{ image }}" alt="Preview of the label" class="d-block border rounded-1"
                style="width: {{ width|unlocalize }}mm; max-width: 100%">
-          <small class="text-muted">{{ length }} mm long</small>
+          <small class="text-muted">{{ length }} mm long{% if form.layout.value == "flag" %} · One flag with both faces{% endif %}</small>
+          {% for value in qr_values %}<div class="small text-break">QR content · {{ value }}</div>{% endfor %}
+          {% for warning in warnings %}<div class="text-warning">{{ warning }}</div>{% endfor %}
         {% endif %}
       {% endif %}
     {% else %}

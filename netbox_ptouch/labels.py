@@ -3,6 +3,7 @@ Labels for Brother P-touch printers in the network.
 
 Follows the Brother "Raster Command Reference" for PT-E550W/P750W/P710BT and PT-P900/P900W/P950NW/P910BT.
 """
+import io
 import math
 import socket
 from dataclasses import dataclass
@@ -11,7 +12,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import segno
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from netbox.plugins import get_plugin_config
 
@@ -48,6 +49,34 @@ class Label:
     name: str
     lines: tuple = ()
     codes: tuple = ()  # contents for the QR code, the first one that fits is used
+
+    title_height: float = NAME_HEIGHT
+    line_height: float = LINE_HEIGHT
+    bold: bool = True
+    logo: bytes | None = None
+    boxes: dict | None = None
+    length: int = 50
+    elements: list | None = None
+
+
+def apply_design(label, design, logo):
+    if design is None:
+        return Label(label.name, label.lines, label.codes, logo=logo)
+    values = dict(zip(('name', 'line1', 'line2'), (label.name, *label.lines, '', ''), strict=False))
+    title = design.title.format_map(values).strip()
+    if not title:
+        raise LabelError('the design produces an empty title')
+    lines = tuple(line.format_map(values).strip() for line in design.details.splitlines())
+    if not design.boxes:
+        lines = tuple(filter(None, lines))
+    return Label(title, lines, label.codes if design.qr else (), design.title_height, design.line_height,
+                 design.bold, logo, design.boxes, design.length)
+
+
+def _logo(label, size):
+    if label.logo:
+        with Image.open(io.BytesIO(label.logo)) as image:
+            return image.resize((size, size), Image.Resampling.LANCZOS)
 
 
 @dataclass(frozen=True)
@@ -120,35 +149,40 @@ def get_places(obj):
 
 
 @lru_cache(maxsize=256)
-def _get_font(size, bold):
+def _get_font(size, bold, family='lato'):
+    if family == 'aileron':
+        return ImageFont.load_default(size=size)
     return ImageFont.truetype(FONTS / ('Lato-Bold.woff2' if bold else 'Lato-Regular.woff2'), size)
 
 
-def _measure(text, size, bold):
-    font = _get_font(size, bold)
+def _measure(text, size, bold, family='lato'):
+    font = _get_font(size, bold, family)
     top, bottom = font.getbbox('Ägjp|')[1::2]
     return math.ceil(font.getlength(text)) + 1, bottom - top, top
 
 
-def _fit(text, height, width=None, bold=False):
+def _fit(text, height, width=None, bold=False, family='lato'):
     """Largest font size for a line of this height and width"""
-    reference = _measure(text, 100, bold)
+    reference = _measure(text, 100, bold, family)
+    if not reference[1]:
+        raise LabelError('a line contains no printable characters')
     factor = height / reference[1]
     if width is not None:
         factor = min(factor, width / reference[0])
     size = max(int(100 * factor) + 1, 1)
     while size > 1:
-        found = _measure(text, size, bold)
+        found = _measure(text, size, bold, family)
         if found[1] <= height and (width is None or found[0] <= width):
             break
         size -= 1
     return size
 
 
-def _draw_line(text, size, bold=False):
-    width, height, top = _measure(text, size, bold)
+def _draw_line(text, size, bold=False, family='lato'):
+    width, height, top = _measure(text, size, bold, family)
     image = Image.new('L', (width, height))
-    ImageDraw.Draw(image).text((0, -top), text, fill=255, font=_get_font(size, bold))
+    stroke = max(1, round(size / 45)) if family == 'aileron' and bold else 0
+    ImageDraw.Draw(image).text((0, -top), text, fill=255, font=_get_font(size, bold, family), stroke_width=stroke)
     return image
 
 
@@ -193,26 +227,118 @@ def _split_all(lines):
     return [part for line in lines for part in _split(line)]
 
 
+def _element_image(item, label, width, height, mm):
+    kind, text = item['type'], item['value']
+    size = item.get('size', 0)
+    if kind == 'logo':
+        return _logo(label, min(width, height))
+    if kind == 'line':
+        thickness = max(1, round((size or 0.3) * mm))
+        if item.get('axis') == 'vertical':
+            width = min(width, thickness)
+        else:
+            height = min(height, thickness)
+        return Image.new('L', (width, height), 255)
+    if not text.strip():
+        return None
+    if kind == 'qr':
+        return draw_qr((text,), min(width, height), mm * MM_PER_INCH)
+    family, bold = item.get('font', 'lato'), item.get('bold', False)
+    limit = min(height, max(1, round(size * mm))) if size else height
+    text = ' '.join(text.splitlines())
+    return _draw_line(text, _fit(text, limit, width, bold, family), bold, family)
+
+
+def _element_layers(label, width, height, mm):
+    for index, item in enumerate(label.elements):
+        x, y, w, h = item['box']
+        left, top = round(x * width / 1000), round(y * height / 1000)
+        dx = round((x + w) * width / 1000) - left
+        dy = round((y + h) * height / 1000) - top
+        if min(dx, dy) < 1:
+            continue
+        image = _element_image(item, label, dx, dy, mm)
+        if image is None or image.width > dx or image.height > dy:
+            continue
+        layer = Image.new('L', (dx, dy))
+        space = dx - image.width
+        offset = {'left': 0, 'right': space}.get(item.get('align'), space // 2)
+        layer.paste(image, (offset, (dy - image.height) // 2))
+        yield str(index), left, top, layer
+
+
+def visual_layers(label, width, height, mm):
+    """Render each element inside its box, in thousandths of the printable area."""
+    if label.elements:
+        yield from _element_layers(label, width, height, mm)
+        return
+    texts = dict(zip(('title', 'line1', 'line2'), (label.name, *label.lines), strict=False))
+    for key, (x, y, w, h) in label.boxes.items():
+        left, top = round(x * width / 1000), round(y * height / 1000)
+        dx = round((x + w) * width / 1000) - left
+        dy = round((y + h) * height / 1000) - top
+        if key == 'logo' and not label.logo or key == 'qr' and not label.codes:
+            continue
+        if key in ('logo', 'qr'):
+            size = min(dx, dy)
+            if size < 1:
+                raise LabelError(f'enlarge the {key} box')
+            image = _logo(label, size) if key == 'logo' else draw_qr(label.codes, size, mm * MM_PER_INCH)
+            if image is None:
+                continue
+        elif text := texts.get(key):
+            bold = key == 'title' and label.bold
+            image = _draw_line(text, _fit(text, dy, dx, bold), bold)
+        else:
+            continue
+        if image.width > dx or image.height > dy:
+            raise LabelError(f'enlarge the {key} box')
+        layer = Image.new('L', (dx, dy))
+        layer.paste(image, ((dx - image.width) // 2, (dy - image.height) // 2))
+        yield key, left, top, layer
+
+
+def _visual_block(label, width, height, mm):
+    block = Image.new('L', (width, height))
+    for _, x, y, layer in visual_layers(label, width, height, mm):
+        area = block.crop((x, y, x + layer.width, y + layer.height))
+        block.paste(ImageChops.lighter(area, layer), (x, y))
+    return block
+
+
+def visual_size(label, model, tape_width, layout, diameter):
+    family = FAMILIES[model]
+    mm = family.dpi / MM_PER_INCH
+    height = family.tapes[tape_width][1]
+    if layout == WRAP:
+        return height, min(round(label.length * mm), round(math.pi * diameter * mm) - family.margin)
+    return int(label.length * mm), height
+
+
 def _draw_block(label, height, mm):
     """QR code, name and details in the height of the tape, as short as possible"""
+    if label.boxes or label.elements:
+        return _visual_block(label, int(label.length * mm), height, mm)
     scale = max(1, height / mm / FULL_HEIGHT)
+    logo = _logo(label, min(height, round(QR_SIZE * mm)))
     lines = [line for line in label.lines if line]
     if height < 4 * mm:
         # there is only space for the name
         lines = []
     if height < 6 * mm:
         # one line, the details in half the height beside it
-        name = _draw_line(label.name, _fit(label.name, height, MAX_NAME_LENGTH * mm, bold=True), bold=True)
-        details = [_draw_line(line, _fit(line, height // 2)) for line in lines]
-        return _join([name, _join(details, vertical=True) if details else None], round(GAP * mm))
+        size = _fit(label.name, min(height, int(label.title_height * mm)), MAX_NAME_LENGTH * mm, bold=label.bold)
+        name = _draw_line(label.name, size, bold=label.bold)
+        details = [_draw_line(line, _fit(line, min(height // 2, int(label.line_height * mm)))) for line in lines]
+        return _join([logo, name, _join(details, vertical=True) if details else None], round(GAP * mm))
     name_share = 1.3  # the name is at least this much higher than a line
-    line_height = int(min(LINE_HEIGHT * scale * mm, height / (len(lines) + name_share)))
+    line_height = int(min(label.line_height * scale * mm, height / (len(lines) + name_share)))
 
     def draw(lines):
-        name_height = int(min(NAME_HEIGHT * scale * mm, height - len(lines) * line_height))
-        size = max(_fit(label.name, name_height, MAX_NAME_LENGTH * scale * mm, bold=True),
-                   _fit(label.name, line_height, bold=True))
-        return _join([_draw_line(label.name, size, bold=True),
+        name_height = int(min(label.title_height * scale * mm, height - len(lines) * line_height))
+        size = max(_fit(label.name, name_height, MAX_NAME_LENGTH * scale * mm, bold=label.bold),
+                   _fit(label.name, min(line_height, int(label.title_height * scale * mm)), bold=label.bold))
+        return _join([_draw_line(label.name, size, bold=label.bold),
                       *(_draw_line(line, _fit(line, line_height)) for line in lines)], vertical=True)
 
     choices = [lines]
@@ -220,32 +346,43 @@ def _draw_block(label, height, mm):
         choices.append(_split_all(lines))
     text = min(map(draw, choices), key=lambda image: image.width)
     code = draw_qr(label.codes, int(min(height, QR_SIZE * scale * mm)), mm * MM_PER_INCH)
-    return _join([code, text], round(GAP * mm))
+    return _join([logo, code, text], round(GAP * mm))
 
 
 def _draw_wrapped_block(label, width, height, mm):
     """Lines along the cable, None if they do not fit into this height around it"""
+    if label.boxes or label.elements:
+        return _visual_block(label, width, min(height, round(label.length * mm)), mm)
     minimum, gap = MIN_LINE_HEIGHT * mm, round(GAP * mm)
+    logo = _logo(label, max(1, int(min(width / 4, height / 2, 6 * mm))))
+    if logo:
+        width -= logo.width + gap
     for code in (draw_qr(label.codes, int(min(QR_SIZE * mm, 0.6 * height, width / 2)), mm * MM_PER_INCH), None):
         name_width = width - (code.width + gap if code else 0)
         rest = height - (code.height + gap // 2 if code else 0)
         # with a code the name is beside it, otherwise above the lines
-        rows = len(label.lines) + (0 if code else 1.3)
-        line_height = int(min(LINE_HEIGHT * mm, rest / rows))
+        rows = len(label.lines) + (0 if code and label.lines else 1.3)
+        line_height = int(min(label.line_height * mm, rest / rows))
         name_height = code.height if code else rest - len(label.lines) * line_height
         if line_height < minimum:
             continue
-        name = _fit(label.name, int(min(NAME_HEIGHT * mm, name_height)), name_width, bold=True)
+        name = _fit(label.name, int(min(label.title_height * mm, name_height)), name_width, bold=label.bold)
+        if not label.lines:
+            if _measure('x', name, label.bold)[1] < minimum:
+                continue
+            head = _join([code, _draw_line(label.name, name, bold=label.bold)], gap)
+            return _join([logo, head], gap)
         choices = [label.lines]
         if rest >= len(_split_all(label.lines)) * line_height:
             choices.append(_split_all(label.lines))
         size, lines = max(((min(_fit(line, line_height, width) for line in lines), lines) for lines in choices),
                           key=lambda choice: choice[0])
-        if min(_measure('x', size, False)[1], _measure('x', name, True)[1]) < minimum:
+        if min(_measure('x', size, False)[1], _measure('x', name, label.bold)[1]) < minimum:
             continue
-        head = _join([code, _draw_line(label.name, name, bold=True)], gap)
+        head = _join([code, _draw_line(label.name, name, bold=label.bold)], gap)
         text = _join([_draw_line(line, size) for line in lines], vertical=True)
-        return _join([head, text], gap // 2 if code else 0, vertical=True)
+        block = _join([head, text], gap // 2 if code else 0, vertical=True)
+        return _join([logo, block], gap)
     return None
 
 
@@ -286,6 +423,8 @@ def draw_label(label, model, tape_width, layout=None, diameter=None):
     else:
         drawn = _draw_block(label, height, mm)
         length = drawn.width
+    if label.elements and drawn.getbbox() is None:
+        raise LabelError('No printable content. Check empty values and element sizes.')
     if length > MAX_LENGTH * mm or drawn.width + 2 * family.margin > family.max_length:
         raise LabelError('the text is too long')
     image = Image.new('L', (max(drawn.width, family.min_length), height))

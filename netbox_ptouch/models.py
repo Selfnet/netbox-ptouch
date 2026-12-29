@@ -21,7 +21,7 @@ class LabelPrinter(NetBoxModel):
 
     class Meta:
         ordering = ('location__site__name', 'location__name', 'pk')
-        permissions = [('print', 'Print labels')]
+        permissions = [('print', 'Print labels'), ('design', 'Manage label designs and logo')]
 
     def __str__(self):
         return ' / '.join(str(part) for part in (self.location.site, *self.get_locations()))
@@ -44,3 +44,27 @@ class LabelPrinter(NetBoxModel):
             raise ValidationError({'host': 'This printer host and port are not allowed by the server configuration.'})
         if self.model in FAMILIES and self.tape_width not in FAMILIES[self.model].tapes:
             raise ValidationError({'tape_width': f'{self.model} does not support this tape.'})
+
+
+class LabelDesign(models.Model):
+    object_type = models.CharField(max_length=200)
+    tape_width = models.PositiveSmallIntegerField(choices=list(TAPES.items()))
+    layout = models.CharField(max_length=8, choices=[('plain', 'Standard'), ('flag', 'Flag'), ('wrap', 'Wrap around')])
+    name = models.CharField(max_length=60, blank=True, help_text='Leave empty for the default design.')
+    title = models.CharField(max_length=100, default='{name}')
+    details = models.TextField(blank=True, default='{line1}\n{line2}', max_length=201)
+    title_height = models.FloatField(default=5.5, validators=[MinValueValidator(1.6), MaxValueValidator(32)])
+    line_height = models.FloatField(default=2.8, validators=[MinValueValidator(1.6), MaxValueValidator(32)])
+    bold = models.BooleanField(default=True)
+    qr = models.BooleanField(default=True)
+    elements = models.JSONField(default=list, blank=True)
+    boxes = models.JSONField(default=dict, blank=True)
+    length = models.PositiveSmallIntegerField(default=50, validators=[MinValueValidator(5), MaxValueValidator(100)])
+
+    class Meta:
+        ordering = ('object_type', 'tape_width', 'layout', 'name')
+        constraints = [models.UniqueConstraint(fields=ordering, name='ptouch_unique_design')]
+
+
+class LabelLogo(models.Model):
+    image = models.BinaryField()

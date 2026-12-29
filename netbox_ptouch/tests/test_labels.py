@@ -1,5 +1,6 @@
 import base64
 import io
+import json
 import math
 import re
 import socket
@@ -16,6 +17,7 @@ from django.urls import reverse
 from PIL import Image, ImageChops
 
 from dcim.models import Cable, Device, DeviceRole, DeviceType, Interface, Location, Manufacturer, Site
+from extras.models import CustomField
 from ipam.models import VLAN
 from users.models import ObjectPermission
 
@@ -26,6 +28,7 @@ from netbox_ptouch.labels import (
     WRAP,
     Label,
     LabelError,
+    apply_design,
     draw_label,
     draw_qr,
     draw_tape,
@@ -33,7 +36,7 @@ from netbox_ptouch.labels import (
     get_label,
     get_length,
 )
-from netbox_ptouch.models import LabelPrinter
+from netbox_ptouch.models import LabelDesign, LabelLogo, LabelPrinter
 from netbox_ptouch.printer_status import Status, build_request, parse_status, read_status
 
 from .printer import FakePrinter, FakeStatus, parse, status
@@ -385,7 +388,7 @@ class PrintTest(TestCase):
         self.assertTrue(requests)
         for tag in requests:
             if 'hx-include="closest form"' in tag:
-                self.assertIn('hx-params="printer,tape_width,copies,layout,diameter"', tag)
+                self.assertIn('hx-params="printer,tape_width,copies,layout,diameter,design"', tag)
             else:
                 self.assertIn('hx-include="#id_label_printer', tag)
 
@@ -589,3 +592,201 @@ class PrintTest(TestCase):
         self.assertEqual([entry['location']['name'] for entry in response.json()['results']], ['Basement'])
         self.client.force_login(self.user)
         self.assertEqual(self.client.get('/api/plugins/ptouch/label-printers/').status_code, 403)
+
+    def test_design_editor(self):
+        url = reverse('plugins:netbox_ptouch:designs')
+        self.client.force_login(self.user)
+        self.assertEqual(self.client.get(url).status_code, 403)
+        self.client.force_login(self.admin)
+        self.assertContains(self.client.get(url), 'Saved designs')
+        data = dict(object_type='dcim.cable', tape_width=12, layout='flag', title='ID {name}',
+                    title_height=4, line_height=2, details='{line2}', action='save')
+        self.assertContains(self.client.post(url, data | {'action': 'preview'}), 'data:image/png')
+        self.assertContains(self.client.post(url, data | {'title': '{name.__class__}'}), 'placeholders')
+        self.assertEqual(self.client.post(url, data).status_code, 302)
+        self.assertEqual(self.client.post(url, data).status_code, 200)
+        design = LabelDesign.objects.get()
+        expected = draw_label(Label('ID C-04217', ('sw-b xe-0/0/1',), (), 4, 2, False), 'PT-P750W', 12, FLAG, 6)
+        preview = self.image(self.dialog()).convert('1')
+        self.assertEqual(preview.tobytes(), draw_tape(expected, 'PT-P750W', 12).tobytes())
+        self.client.force_login(self.admin)
+        edit = reverse('plugins:netbox_ptouch:edit_design', args=[design.pk])
+        self.assertEqual(self.client.post(edit, data | {'name': 'Special'}).status_code, 302)
+        self.assertIn('Special', self.dialog())
+        self.assertNotIn('Special', self.dialog(tape_width=18))
+        self.assertContains(self.send(design=design.pk, tape_width=18), 'design unavailable')
+        with FakePrinter() as fake:
+            self.allowed['127.0.0.1'].append(fake.port)
+            LabelPrinter.objects.filter(pk=self.printer.pk).update(port=fake.port)
+            self.send(design=design.pk)
+        page = parse(fake.data, 100)[0][1]
+        self.assertEqual(page.crop((0, 29, page.width, 99)).tobytes(), expected.tobytes())
+
+    def test_global_logo(self):
+        url = reverse('plugins:netbox_ptouch:designs')
+        self.client.force_login(self.admin)
+        for size in [(10, 20), (20, 20)]:
+            file = io.BytesIO()
+            Image.new('RGBA', size, 'black').save(file, 'PNG')
+            file.name = 'logo.png'
+            file.seek(0)
+            response = self.client.post(url, {'action': 'upload', 'logo': file})
+            self.assertEqual(response.status_code, 302 if size[0] == size[1] else 200)
+        self.assertContains(self.client.get(url), 'Current logo')
+        logo = LabelLogo.objects.get().image
+        design = LabelDesign.objects.create(object_type='dcim.cable', layout=FLAG, tape_width=12,
+                                            name='Short', title='ID {name}', details='', qr=False)
+        preview = self.image(self.dialog(design=design.pk)).convert('1')
+        with FakePrinter() as fake:
+            self.allowed['127.0.0.1'].append(fake.port)
+            LabelPrinter.objects.filter(pk=self.printer.pk).update(port=fake.port)
+            self.send(design=design.pk)
+        page = parse(fake.data, 100)[0][1]
+        raster = page.crop((0, 29, page.width, 99))
+        self.assertEqual(preview.tobytes(), draw_tape(raster, 'PT-P750W', 12).tobytes())
+        self.assertTrue(raster.getpixel((1, 35)))
+        for layout, width in [(None, 3), (FLAG, 12), (WRAP, 24)]:
+            label = replace(self.cable_label(), logo=logo)
+            output = draw_label(label, 'PT-P750W', width, layout, 8)
+            self.assertNotEqual(output.tobytes(),
+                                draw_label(self.cable_label(), 'PT-P750W', width, layout, 8).tobytes())
+        self.client.force_login(self.admin)
+        self.client.post(url, {'action': 'remove_logo'})
+        self.assertFalse(LabelLogo.objects.exists())
+
+    def test_free_placement(self):
+        url = reverse('plugins:netbox_ptouch:designs')
+        self.client.force_login(self.admin)
+        editor = self.client.get(url)
+        self.assertContains(editor, 'Free placement')
+        self.assertContains(editor, 'id="element" class="form-select no-ts')
+        form = editor.context['form']
+        self.assertEqual(form['length'].value(), 50)
+        self.assertEqual(form['details'].value(), '{line1}\n{line2}')
+        for field in ('tape_width', 'layout'):
+            self.assertIn('no-ts', form.fields[field].widget.attrs['class'].split())
+        boxes = {'title': [500, 0, 500, 500], 'line1': [0, 500, 400, 500], 'line2': [500, 500, 500, 500],
+                 'logo': [0, 0, 100, 100], 'qr': [100, 0, 200, 200]}
+        data = dict(object_type='dcim.device', tape_width=12, layout='plain', title='{name}', length=40,
+                    title_height=4, line_height=2, details='{line2}', action='live', boxes=json.dumps(boxes))
+        result = self.client.post(url, data).json()
+        self.assertEqual(set(result['layers']), {'title', 'line1'})
+        self.assertFalse(LabelDesign.objects.exists())
+        self.assertEqual(self.client.post(url, data | {'action': 'save'}).status_code, 302)
+        design = LabelDesign.objects.get()
+        self.assertEqual(design.boxes, boxes)
+        sample = Label('SW-01', ('Switch', 'SN 12345'))
+        label = apply_design(sample, design, None)
+        raster = draw_label(label, 'PT-P900W', 12)
+        self.assertEqual(raster.size, (result['w'], result['h']))
+        self.assertEqual(self.image('data:image/png;base64,' + result['image'] + '"').convert('1').tobytes(),
+                         draw_tape(raster, 'PT-P900W', 12).tobytes())
+        self.assertIsNone(raster.crop((0, 0, raster.width // 2, raster.height // 2)).getbbox())
+        for layout in (FLAG, WRAP):
+            response = self.client.post(url, data | dict(layout=layout, object_type='dcim.cable', tape_width=24))
+            self.assertIn('image', response.json())
+        boxes['title'][0] = 900
+        self.assertIn('error', self.client.post(url, data | {'boxes': json.dumps(boxes)}).json())
+
+    def test_device_element_sources_and_printed_output(self):
+        obj = self.ports[0].device
+        cf = CustomField.objects.create(name='cost_center', label='Cost Center', type='text')
+        cf.object_types.add(ContentType.objects.get_for_model(obj))
+        obj.serial = 'SW2026-534'
+        obj.asset_tag = 'INV-4217'
+        obj.custom_field_data = {'cost_center': 'IT-200'}
+        obj.save()
+        self.client.force_login(self.admin)
+        url = reverse('plugins:netbox_ptouch:designs')
+        sources = self.client.get(url, dict(action='sources', type='dcim.device', q='INV-4217')).json()
+        self.assertEqual([o['id'] for o in sources['objects']], [str(obj.pk)])
+        self.assertIn({'key': 'cf.cost_center', 'name': 'Custom · Cost Center'}, sources['fields'])
+        items = [
+            dict(type='field', source='name', box=[260, 0, 740, 200], bold=True, align='left'),
+            dict(type='field', source='site', box=[260, 200, 740, 200], font='aileron'),
+            dict(type='field', source='device_type.manufacturer', box=[260, 400, 740, 200], size=2),
+            dict(type='field', source='cf.cost_center', box=[260, 600, 740, 200], prefix='CC '),
+            dict(type='text', text='Lab', box=[260, 800, 740, 200], align='right'),
+            dict(type='line', axis='vertical', size=0.25, box=[230, 0, 30, 1000]),
+            dict(type='qr', source='serial', box=[0, 0, 220, 1000]),
+        ]
+        data = dict(object_type='dcim.device', tape_width=12, layout='plain', title='{name}', length=60,
+                    title_height=4, line_height=2, action='live', elements=json.dumps(items), name='Inventory',
+                    sample_model='PT-P750W', preview_object=obj.pk)
+        live = self.client.post(url, data).json()
+        self.assertEqual(live['values'], ['sw-a', 'Campus', 'M', 'CC IT-200', 'Lab', '', obj.serial])
+        self.assertEqual(live['qr_values'], [obj.serial])
+        self.assertEqual(len(live['layers']), len(items))
+        self.assertEqual(live['warnings'], [])
+        response = self.client.post(url, data | {'action': 'save'})
+        design = LabelDesign.objects.get()
+        self.assertIn(f'/designs/{design.pk}/?preview_object={obj.pk}', response.url)
+        self.assertNotIn(obj.serial, json.dumps(design.elements))
+        edit_url = reverse('plugins:netbox_ptouch:edit_design', args=[design.pk])
+        opened = self.client.get(edit_url, {'action': 'dialog', 'preview_object': obj.pk}, follow=True)
+        self.assertContains(opened, live['image'])
+        self.assertContains(opened, f'value="{design.pk}" selected')
+        self.assertContains(self.client.get(self.url(obj), {'saved': design.pk, 'tape_width': 6}),
+                            'does not support the selected design')
+        # A printer user with no access to the site cannot use this design.
+        self.client.force_login(self.user)
+        self.assertEqual(self.client.get(self.url(obj), {'design': design.pk}).status_code, 403)
+        html = self.dialog(obj=obj, user=self.admin, design=design.pk)
+        self.assertIn(live['image'], html)
+        self.assertIn(obj.serial, html)
+        with FakePrinter() as fake:
+            self.allowed['127.0.0.1'].append(fake.port)
+            LabelPrinter.objects.filter(pk=self.printer.pk).update(port=fake.port)
+            self.send(user=self.admin, obj=obj, design=design.pk, copies=1)
+        raster = parse(fake.data, 100)[0][1]
+        tape = draw_tape(raster.crop((0, 29, raster.width, 99)), 'PT-P750W', 12)
+        self.assertEqual(tape.tobytes(), self.image(html).convert('1').tobytes())
+
+    def test_visual_validation_and_preview_permissions(self):
+        url = reverse('plugins:netbox_ptouch:designs')
+        self.client.force_login(self.admin)
+        url_item = dict(type='qr', source='url', box=[0, 0, 1000, 1000])
+        data = dict(object_type='dcim.device', tape_width=24, layout='plain', title='{name}',
+                    title_height=4, line_height=2, action='live', preview_object=self.ports[0].device_id)
+        for changes in [dict(type='unknown'), dict(source='__class__'), dict(source='site.password'),
+                        dict(source='cf.secret'), dict(box=[0, 100, 1000, 950]), dict(size=-1), dict(font='../x')]:
+            invalid = dict(elements=json.dumps([url_item | changes]))
+            self.assertIn('error', self.client.post(url, data | invalid).json())
+        for source, expected in [('url', 'http://testserver' + self.ports[0].device.get_absolute_url()),
+                                 ('literal', 'CUSTOM-123')]:
+            item = url_item | dict(source=source, text='CUSTOM-123')
+            result = self.client.post(url, data | dict(elements=json.dumps([item]))).json()
+            self.assertEqual(result['qr_values'], [expected])
+        permission = ObjectPermission.objects.create(name='designs', actions=['design'])
+        permission.object_types.add(ContentType.objects.get_for_model(LabelPrinter))
+        permission.users.add(self.reader)
+        self.client.force_login(self.reader)
+        choices = self.client.get(url, dict(action='sources', type='dcim.device')).json()
+        self.assertEqual(choices['objects'], [])
+        result = self.client.post(url, data | dict(elements=json.dumps([url_item]))).json()
+        self.assertIn('error', result)
+        self.assertNotIn('image', result)
+        cable = data | dict(object_type='dcim.cable', preview_object=self.cable.pk, layout='flag',
+                            elements=json.dumps([url_item | dict(type='field', source='end_a')]))
+        self.assertIn('error', self.client.post(url, cable).json())
+
+    def test_missing_values_and_late_logo(self):
+        self.client.force_login(self.admin)
+        url = reverse('plugins:netbox_ptouch:designs')
+        items = [dict(type='text', box=[0, 0, 1000, 400], text='Switch'),
+                 dict(type='qr', box=[0, 400, 1000, 600], source='asset_tag')]
+        data = dict(object_type='dcim.device', tape_width=24, layout='plain', title='{name}',
+                    title_height=4, line_height=2, action='live', preview_object=self.ports[0].device_id,
+                    elements=json.dumps(items))
+        self.assertContains(self.client.get(url), 'id="htmx-modal-content"')
+        result = self.client.post(url, data).json()
+        self.assertEqual(result['qr_values'], [])
+        self.assertIn('empty value', result['warnings'][0])
+        self.assertEqual(list(result['layers']), ['0'])
+        logo = io.BytesIO()
+        Image.new('L', (20, 20), 255).save(logo, 'PNG')
+        LabelLogo.objects.create(pk=1, image=logo.getvalue())
+        branded = self.client.post(url, data).json()
+        self.assertEqual(list(branded['layers']), ['0', '2'])
+        self.assertNotEqual(result['image'], branded['image'])
+        self.assertFalse(LabelDesign.objects.exists())
